@@ -47,13 +47,106 @@ API Gateway ──► Indexer Lambda          API Gateway ──► Querier Lamb
 | AWS CLI v2  | Configured with credentials |
 | Python 3.12 | For packaging Lambda ZIPs |
 | S3 Bucket   | Any bucket in the target region |
-| Bedrock model access | Enable **Titan Embeddings v1** and **Claude 3 Sonnet** in the [Bedrock console](https://console.aws.amazon.com/bedrock/home#/modelaccess) |
 
 ### IAM permissions needed for the deploying principal
 
 ```
-cloudformation:*, lambda:*, iam:*, apigateway:*, aoss:*, s3:GetObject, s3:PutObject, logs:*
+cloudformation:*, lambda:*, iam:*, apigateway:*, aoss:*, s3:GetObject, s3:PutObject, logs:*,
+aws-marketplace:Subscribe, aws-marketplace:Unsubscribe, aws-marketplace:ViewSubscriptions
 ```
+
+### Bedrock model access (no manual enable step needed as of late 2025)
+
+As of late 2025, Amazon Bedrock automatically subscribes your account to foundation models
+on first invocation — there is no longer a "Model access" dashboard to click through.
+
+**Titan Embeddings** (`amazon.titan-embed-text-v1`) — Amazon's own model, zero setup needed.
+Just invoke it; works immediately as long as your IAM role has `bedrock:InvokeModel`.
+
+**Claude 3 Sonnet** (`anthropic.claude-3-sonnet-20240229-v1:0`) — Anthropic model, requires
+two one-time steps:
+
+#### Step 1 — IAM: allow AWS Marketplace subscription
+
+Attach this to the IAM role/user you use to deploy and invoke Bedrock
+(the Lambda execution role in `rag-stack.yaml` already includes `bedrock:InvokeModel`; the
+Marketplace permissions are needed on your *personal* deploying identity or the Lambda role
+for the first invocation to auto-subscribe):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": [
+      "aws-marketplace:Subscribe",
+      "aws-marketplace:Unsubscribe",
+      "aws-marketplace:ViewSubscriptions"
+    ],
+    "Resource": "*"
+  }]
+}
+```
+
+Or simply attach the AWS-managed **`AmazonBedrockFullAccess`** policy — it covers everything.
+
+> **Enterprise / AWS Organizations note:** If an SCP blocks `aws-marketplace:Subscribe`
+> in your account (common at JPMC and other large orgs), raise a request with your
+> cloud platform team to allow it for the Bedrock account. Once one identity in the
+> org subscribes, all other accounts in the org inherit access automatically.
+
+#### Step 2 — Anthropic First-Time Use (FTU) form (once per AWS Org)
+
+Anthropic requires a one-time use-case declaration before Claude can be invoked.
+Submit it via the console **or** CLI — access is granted immediately after submission.
+
+**Console (easiest):**
+1. Open [console.aws.amazon.com/bedrock](https://console.aws.amazon.com/bedrock)
+2. Left sidebar → **Model catalog** → search **Claude 3 Sonnet** → click it
+3. Click **"View in playground"** — this surfaces the FTU form
+4. Fill in company name, website, industry, intended use case → **Submit**
+5. Access is active immediately — no waiting period
+
+**CLI:**
+```bash
+# 1. Get the offer token
+aws bedrock list-foundation-model-agreement-offers \
+  --model-id anthropic.claude-3-sonnet-20240229-v1:0 \
+  --offer-type ALL
+
+# 2. Submit the FTU form (edit the values to match your org)
+aws bedrock put-use-case-for-model-access \
+  --form-data '{
+    "companyName": "Your Company",
+    "companyWebsite": "https://yourcompany.com",
+    "intendedUsers": "1",
+    "industryOption": "financial_services",
+    "useCases": "RAG-based internal knowledge retrieval using OpenSearch Serverless"
+  }'
+```
+
+#### Step 3 — Verify both models work
+
+```bash
+# Titan Embeddings
+aws bedrock-runtime invoke-model \
+  --model-id amazon.titan-embed-text-v1 \
+  --content-type application/json \
+  --accept application/json \
+  --body '{"inputText":"hello world"}' \
+  --region us-east-1 /tmp/titan-test.json && echo "Titan OK"
+
+# Claude 3 Sonnet
+aws bedrock-runtime invoke-model \
+  --model-id anthropic.claude-3-sonnet-20240229-v1:0 \
+  --content-type application/json \
+  --accept application/json \
+  --body '{"anthropic_version":"bedrock-2023-05-31","max_tokens":20,"messages":[{"role":"user","content":"ping"}]}' \
+  --region us-east-1 /tmp/claude-test.json && echo "Claude OK"
+```
+
+If both print `OK` → run `deploy.sh`. If you get `AccessDeniedException` on Claude,
+the FTU form in Step 2 was not yet submitted.
 
 ---
 
