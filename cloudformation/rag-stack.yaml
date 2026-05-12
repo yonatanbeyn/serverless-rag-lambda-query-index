@@ -1,0 +1,361 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Serverless RAG Workflow — OpenSearch Serverless (Vector Engine) + Amazon Bedrock Claude
+  Provisions: OpenSearch Serverless Collection, two Lambda functions (Indexer & Querier),
+  API Gateway REST API, IAM roles, and required data-access / security / encryption policies.
+
+##############################################################################
+# Parameters
+##############################################################################
+Parameters:
+  CollectionName:
+    Type: String
+    Default: rag-vectors
+    Description: Name for the OpenSearch Serverless vector collection (lowercase, no spaces)
+
+  IndexName:
+    Type: String
+    Default: rag-index
+    Description: OpenSearch index name for storing document embeddings
+
+  EmbeddingModel:
+    Type: String
+    Default: amazon.titan-embed-text-v1
+    Description: Bedrock model ID used for generating embeddings
+
+  LLMModel:
+    Type: String
+    Default: anthropic.claude-3-sonnet-20240229-v1:0
+    Description: Bedrock model ID for the Claude LLM
+
+  LambdaMemoryMB:
+    Type: Number
+    Default: 512
+    MinValue: 128
+    MaxValue: 3008
+
+  LambdaTimeoutSeconds:
+    Type: Number
+    Default: 60
+    MinValue: 10
+    MaxValue: 900
+
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 180, 365]
+
+##############################################################################
+# Resources
+##############################################################################
+Resources:
+
+  # ── Lambda execution role ──────────────────────────────────────────────────
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: BedrockAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: "*"
+        - PolicyName: OpenSearchServerlessAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - aoss:APIAccessAll
+                Resource: !Sub "arn:aws:aoss:${AWS::Region}:${AWS::AccountId}:collection/*"
+
+  # ── OpenSearch Serverless encryption policy ───────────────────────────────
+  OSEncryptionPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub "${CollectionName}-enc"
+      Type: encryption
+      Policy: !Sub |
+        {
+          "Rules": [
+            {
+              "ResourceType": "collection",
+              "Resource": ["collection/${CollectionName}"]
+            }
+          ],
+          "AWSOwnedKey": true
+        }
+
+  # ── OpenSearch Serverless network policy (public access) ──────────────────
+  OSNetworkPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub "${CollectionName}-net"
+      Type: network
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {
+                "ResourceType": "collection",
+                "Resource": ["collection/${CollectionName}"]
+              },
+              {
+                "ResourceType": "dashboard",
+                "Resource": ["collection/${CollectionName}"]
+              }
+            ],
+            "AllowFromPublic": true
+          }
+        ]
+
+  # ── OpenSearch Serverless data-access policy ──────────────────────────────
+  OSDataAccessPolicy:
+    Type: AWS::OpenSearchServerless::AccessPolicy
+    Properties:
+      Name: !Sub "${CollectionName}-dap"
+      Type: data
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {
+                "ResourceType": "index",
+                "Resource": ["index/${CollectionName}/*"],
+                "Permission": [
+                  "aoss:CreateIndex",
+                  "aoss:DeleteIndex",
+                  "aoss:UpdateIndex",
+                  "aoss:DescribeIndex",
+                  "aoss:ReadDocument",
+                  "aoss:WriteDocument"
+                ]
+              },
+              {
+                "ResourceType": "collection",
+                "Resource": ["collection/${CollectionName}"],
+                "Permission": [
+                  "aoss:CreateCollectionItems",
+                  "aoss:DescribeCollectionItems",
+                  "aoss:UpdateCollectionItems"
+                ]
+              }
+            ],
+            "Principal": [
+              "${LambdaExecutionRole.Arn}",
+              "arn:aws:iam::${AWS::AccountId}:root"
+            ]
+          }
+        ]
+
+  # ── OpenSearch Serverless vector collection ───────────────────────────────
+  VectorCollection:
+    Type: AWS::OpenSearchServerless::Collection
+    DependsOn:
+      - OSEncryptionPolicy
+      - OSNetworkPolicy
+      - OSDataAccessPolicy
+    Properties:
+      Name: !Ref CollectionName
+      Type: VECTORSEARCH
+      Description: Vector store for RAG workflow embeddings
+
+  # ── Indexer Lambda ────────────────────────────────────────────────────────
+  IndexerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-indexer"
+      Description: "Chunks documents, generates Titan embeddings, stores vectors in OpenSearch Serverless"
+      Runtime: python3.12
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      MemorySize: !Ref LambdaMemoryMB
+      Timeout: !Ref LambdaTimeoutSeconds
+      Environment:
+        Variables:
+          COLLECTION_ENDPOINT: !GetAtt VectorCollection.CollectionEndpoint
+          INDEX_NAME: !Ref IndexName
+          EMBEDDING_MODEL: !Ref EmbeddingModel
+          AWS_ACCOUNT_ID: !Ref AWS::AccountId
+          REGION: !Ref AWS::Region
+      Code:
+        ZipFile: |
+          # Placeholder — deploy real code via `scripts/deploy.sh`
+          def lambda_handler(event, context):
+              return {"statusCode": 200, "body": "Deploy real code"}
+
+  IndexerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${IndexerFunction}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ── Querier Lambda ────────────────────────────────────────────────────────
+  QuerierFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-querier"
+      Description: "Embeds user query, retrieves top-k docs from AOSS, calls Claude via Bedrock"
+      Runtime: python3.12
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      MemorySize: !Ref LambdaMemoryMB
+      Timeout: !Ref LambdaTimeoutSeconds
+      Environment:
+        Variables:
+          COLLECTION_ENDPOINT: !GetAtt VectorCollection.CollectionEndpoint
+          INDEX_NAME: !Ref IndexName
+          EMBEDDING_MODEL: !Ref EmbeddingModel
+          LLM_MODEL: !Ref LLMModel
+          TOP_K: "5"
+          AWS_ACCOUNT_ID: !Ref AWS::AccountId
+          REGION: !Ref AWS::Region
+      Code:
+        ZipFile: |
+          def lambda_handler(event, context):
+              return {"statusCode": 200, "body": "Deploy real code"}
+
+  QuerierLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${QuerierFunction}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ── API Gateway REST API ──────────────────────────────────────────────────
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub "${AWS::StackName}-api"
+      Description: "RAG workflow REST API"
+      EndpointConfiguration:
+        Types: [REGIONAL]
+
+  # /index resource
+  IndexResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: index
+
+  IndexMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref IndexResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FnArn}/invocations"
+          - FnArn: !GetAtt IndexerFunction.Arn
+
+  # /query resource
+  QueryResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: query
+
+  QueryMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref QueryResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FnArn}/invocations"
+          - FnArn: !GetAtt QuerierFunction.Arn
+
+  # Deployment & Stage
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: [IndexMethod, QueryMethod]
+    Properties:
+      RestApiId: !Ref RestApi
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: prod
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          LoggingLevel: INFO
+          MetricsEnabled: true
+
+  # Lambda permissions for API Gateway
+  IndexerInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt IndexerFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/POST/index"
+
+  QuerierInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt QuerierFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/POST/query"
+
+##############################################################################
+# Outputs
+##############################################################################
+Outputs:
+  CollectionEndpoint:
+    Description: OpenSearch Serverless collection endpoint
+    Value: !GetAtt VectorCollection.CollectionEndpoint
+    Export:
+      Name: !Sub "${AWS::StackName}-CollectionEndpoint"
+
+  CollectionArn:
+    Description: OpenSearch Serverless collection ARN
+    Value: !GetAtt VectorCollection.Arn
+
+  IndexerFunctionArn:
+    Description: Indexer Lambda ARN
+    Value: !GetAtt IndexerFunction.Arn
+
+  QuerierFunctionArn:
+    Description: Querier Lambda ARN
+    Value: !GetAtt QuerierFunction.Arn
+
+  ApiEndpoint:
+    Description: API Gateway base URL
+    Value: !Sub "https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+    Export:
+      Name: !Sub "${AWS::StackName}-ApiEndpoint"
+
+  IndexUrl:
+    Description: POST /index endpoint
+    Value: !Sub "https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/prod/index"
+
+  QueryUrl:
+    Description: POST /query endpoint
+    Value: !Sub "https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/prod/query"
